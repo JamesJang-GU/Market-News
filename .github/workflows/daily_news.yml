@@ -2,7 +2,8 @@ name: Daily Logistics News Briefing
 
 on:
   schedule:
-    - cron: "30 14 * * *"   # UTC 14:30 = KST 23:30
+    - cron: "50 23 * * *"   # UTC 23:50 = 다음날 KST 08:50 (매일 아침)
+    
   workflow_dispatch:
 
 # 동시 실행 방지: 실행 중에 또 실행하면 앞 실행이 끝난 뒤 시작 (노션 중복 적재 방지)
