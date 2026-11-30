@@ -27,6 +27,12 @@
    · 종합점수 = 경제 영향도(AI, 60) + 보도량(25) + 구글 주요뉴스 순위(15)
    · 영향도 3 미만·같은 주제·세부분류 3건 이상 제외, 노션 상세에 선정 근거 표시
    · AI 실패 시 키워드 기반 영향도로 대체
+ - [본문 잘림 수정 + 요약 표시]
+   · 노션 본문 1,500자 절단 제거 → 원문 전체를 2,000자 단위 블록으로 분할해 접힌 토글에 저장
+   · 상세 페이지에는 '본문 요약'(AI가 전체 본문 기반 3~5문장 작성)을 표시
+   · AI 실패 시 본문 앞부분을 문장 단위로 잘라 요약으로 사용 (문장 중간 절단 없음)
+   · 본문 추출 보강: <br> 줄바꿈 보존, 언론사 본문 영역(articleBody 등) 우선 탐색,
+     여러 <article> 중 가장 긴 것 선택
 """
 
 import os
@@ -191,6 +197,20 @@ ECON_SUB_KEYWORDS = {
 ECON_LOW_VALUE_KEYWORDS = ["교육감", "교육청", "시위", "간담회", "개최", "협약", "수상", "축제", "기부",
                            "봉사", "행사", "세미나", "포럼", "공모", "인사]", "부고", "운세", "날씨"]
 
+# --- 본문 요약 / 원문 저장 ---
+NO_BODY_TEXT = "원문 링크 참조 필요"   # 본문·RSS 요약 모두 없을 때 저장되는 문구
+BODY_SUMMARY_INPUT_CHARS = 6000       # AI 본문 요약 시 기사당 입력 최대 글자 수
+BODY_SUMMARY_MAX_SENTS = 5            # 본문 요약 최대 문장 수
+BODY_FALLBACK_CHARS = 500             # AI 미사용 시 추출 요약 목표 길이 (문장 단위로 끊음)
+NOTION_TEXT_LIMIT = 2000              # 노션 rich_text 1개 객체 최대 글자 수
+FULL_TEXT_MAX_CHARS = 30000           # 원문 토글에 저장할 최대 글자 수 (노션 요청 500KB 제한 대응)
+
+# 언론사 본문 영역 id/class 힌트 (일반 'content'보다 먼저 탐색)
+BODY_HINT_RE = re.compile(
+    r"(article[_-]?body|articlebody|article[_-]?view|article[_-]?txt|article[_-]?text|"
+    r"article[_-]?content|news[_-]?body|news[_-]?content|news[_-]?text|view[_-]?con|"
+    r"view[_-]?text|view[_-]?body|art[_-]?txt|cont[_-]?view|dic_area|newsct_article)", re.I)
+
 
 # ============================================================
 # 유틸
@@ -220,16 +240,74 @@ def sanitize_category(raw_cat):
             return allowed
     return "글로벌 공급망"
 
-def rt(text, limit=2000):
+def rt(text, limit=NOTION_TEXT_LIMIT):
     """노션 rich_text 1개 객체 최대 2000자 제한 대응"""
     return [{"type": "text", "text": {"content": (text or "")[:limit]}}]
 
-def first_sentence(text, limit=150):
-    """규칙 기반 적재용 요약: 본문 첫 문장"""
-    text = (text or "").strip().split("\n")[0]
-    m = re.search(r"^(.+?[.!?])(\s|$)", text)
-    s = m.group(1) if m else text
-    return s[:limit]
+def shorten(text, limit):
+    """limit 초과 시 단어 경계에서 자르고 '…' 표시 (단어 중간 절단 방지)"""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if " " in cut[limit // 2:]:
+        cut = cut[:cut.rfind(" ")]
+    return cut.rstrip() + "…"
+
+def split_sentences(text):
+    """본문 → 문장 리스트 (마침표·물음표·느낌표 뒤 공백 또는 줄바꿈 기준, '3.5%' 같은 소수점은 유지)"""
+    sents = []
+    for line in (text or "").split("\n"):
+        sents.extend(s.strip() for s in re.split(r"(?<=[.!?])\s+", line.strip()) if s.strip())
+    return sents
+
+def first_sentence(text, limit=300):
+    """규칙 기반 적재용 요약: 본문 첫 문장 (너무 길면 단어 경계에서 생략 표시)"""
+    sents = split_sentences(text)
+    return shorten(sents[0], limit) if sents else ""
+
+def extractive_summary(text, max_chars=BODY_FALLBACK_CHARS, max_sents=BODY_SUMMARY_MAX_SENTS):
+    """AI 미사용 시 본문 요약: 앞부분 문장을 '문장 단위'로 모음 (문장 중간에서 자르지 않음)"""
+    if not text or text == NO_BODY_TEXT:
+        return []
+    out, total = [], 0
+    for s in split_sentences(text):
+        if len(s) < 10:          # 바이라인·사진설명 등 짧은 조각 제외
+            continue
+        if out and (total + len(s) > max_chars or len(out) >= max_sents):
+            break
+        out.append(shorten(s, max_chars))
+        total += len(s)
+    return out
+
+def chunk_text(text, limit=NOTION_TEXT_LIMIT, max_chars=FULL_TEXT_MAX_CHARS):
+    """원문 전체 → 노션 블록용 조각 리스트 (각 limit자 이하, 줄·문장 경계 우선)"""
+    text = (text or "").strip()
+    truncated = len(text) > max_chars
+    if truncated:
+        text = text[:max_chars]
+    pieces = []
+    for line in text.split("\n"):
+        line = line.strip()
+        while len(line) > limit:                       # 한 줄이 너무 길면 문장 경계에서 분할
+            cut = max(line.rfind(". ", 0, limit), line.rfind("? ", 0, limit), line.rfind("! ", 0, limit))
+            cut = cut + 1 if cut > limit // 2 else limit
+            pieces.append(line[:cut].strip())
+            line = line[cut:].strip()
+        if line:
+            pieces.append(line)
+    chunks, buf = [], ""
+    for p in pieces:                                   # 짧은 줄은 한 블록으로 묶음
+        if buf and len(buf) + 1 + len(p) > limit:
+            chunks.append(buf)
+            buf = p
+        else:
+            buf = f"{buf}\n{p}" if buf else p
+    if buf:
+        chunks.append(buf)
+    if truncated:
+        chunks.append(f"… (원문이 {max_chars:,}자를 넘어 이하 생략. 원문 링크 참조)")
+    return chunks
 
 
 # ============================================================
@@ -369,6 +447,44 @@ def extract_article_details(entry):
     """RSS 항목 → (원문 URL, 본문)"""
     return extract_from_link(entry.link, getattr(entry, "summary", ""))
 
+def node_text(node, min_len=30):
+    """본문 영역 → 텍스트. <p> 우선, <p>가 부족하면 줄 단위 (min_len자 이하 줄은 메뉴·캡션으로 보고 제외)"""
+    def clean(s):
+        return re.sub(r"[ \t\u00a0]+", " ", s).strip()
+
+    paragraphs = []
+    for p in node.find_all("p"):
+        for line in p.get_text().split("\n"):          # <br>은 사전에 줄바꿈으로 치환됨
+            line = clean(line)
+            if len(line) > min_len:
+                paragraphs.append(line)
+    text = "\n".join(paragraphs)
+
+    # <p> 없이 <div>/<br>로 본문을 쓰는 언론사 대응
+    if len(text) < 200:
+        lines = [clean(l) for l in node.get_text("\n").split("\n")]
+        text = "\n".join(l for l in lines if len(l) > min_len)
+    return text
+
+def find_body_text(soup):
+    """언론사 본문 영역을 찾아 텍스트 반환.
+    1) articleBody 등 본문 전용 영역(짧은 문단도 포함) → 2) <article>(여러 개면 가장 긴 것)·<main> 등 일반 영역"""
+    specific = ([soup.find(attrs={"itemprop": "articleBody"})]
+                + soup.find_all(id=BODY_HINT_RE) + soup.find_all(class_=BODY_HINT_RE))
+    texts = [node_text(n, min_len=15) for n in specific if n]
+    best = max(texts, key=len, default="")
+    if len(best) >= 200:
+        return best
+
+    generic = (soup.find_all("article") + [soup.find("main")]
+               + [soup.find(id=re.compile(r"(article|content|news|view|body)", re.I))]
+               + [soup.find("div", class_=re.compile(r"(article|content|post|view|news_body)", re.I))])
+    texts = [node_text(n) for n in generic if n]
+    best_generic = max(texts, key=len, default="")
+    if len(best_generic) >= 200:
+        return best_generic
+    return best or best_generic or node_text(soup)
+
 def extract_from_link(link, summary_html=""):
     """뉴스 원문 URL 추적 및 본문 텍스트 수집"""
     rss_snippet = ""
@@ -387,23 +503,10 @@ def extract_from_link(link, summary_html=""):
 
         for tag in soup(["script", "style", "header", "footer", "nav", "aside", "form"]):
             tag.decompose()
+        for br in soup.find_all("br"):      # <br> 줄바꿈 보존 (문장이 붙어 버리는 문제 방지)
+            br.replace_with("\n")
 
-        main_content = (
-            soup.find("article")
-            or soup.find("main")
-            or soup.find(id=re.compile(r"(article|content|news|view|body)", re.I))
-            or soup.find("div", class_=re.compile(r"(article|content|post|view|news_body)", re.I))
-        )
-        target = main_content if main_content else soup
-
-        paragraphs = [p.get_text().strip() for p in target.find_all("p")
-                      if len(p.get_text().strip()) > 30]
-        article_text = "\n".join(paragraphs)
-
-        # <p> 없이 <div>/<br>로 본문을 쓰는 언론사 대응
-        if len(article_text) < 200:
-            lines = [l.strip() for l in target.get_text("\n").split("\n") if len(l.strip()) > 30]
-            article_text = "\n".join(lines)
+        article_text = find_body_text(soup)
 
         if "news.google.com" in res.url:
             article_text = ""   # 구글 중간 페이지 → 본문 아님 (RSS 요약으로 대체)
@@ -411,7 +514,7 @@ def extract_from_link(link, summary_html=""):
         print(f"원문 크롤링 참고 ({real_url[:80]}): {e}", flush=True)
 
     if not article_text or len(article_text) < 50:
-        article_text = rss_snippet if rss_snippet else "원문 링크 참조 필요"
+        article_text = rss_snippet if rss_snippet else NO_BODY_TEXT
 
     return real_url, article_text
 
@@ -513,7 +616,10 @@ def call_llm(prompt):
             print(f"FAIL: [{model_name}] 응답 코드 {response.status_code} / 본문: {body}", flush=True)
         except Exception as e:
             print(f"ERROR: [{model_name}] 요청 오류 - {e}", flush=True)
+    LLM_STATE["all_failed"] = True
     return None
+
+LLM_STATE = {"all_failed": False}   # 이번 실행에서 모든 모델 호출이 실패한 적 있으면 True
 
 def build_prompt(indexed_items, select_n, maritime_rule=True):
     """indexed_items: [(후보번호, candidate), ...]"""
@@ -558,8 +664,9 @@ def build_prompt(indexed_items, select_n, maritime_rule=True):
 - (포인트 3)
 """
 
-FIELD_RE = re.compile(r"^(후보번호|분류|경제관련|영향도|세부분류|주제|요약|시사점|하이라이트)\s*[:：]\s*(.*)$")
-BULLET_RE = re.compile(r"^[-•·*]\s*(.+)$")
+FIELD_RE = re.compile(r"^(후보번호|분류|경제관련|영향도|세부분류|주제|요약|시사점|하이라이트|본문요약)\s*[:：]\s*(.*)$")
+BULLET_RE = re.compile(r"^(?:[-•·*]|\d+[.)])\s*(.+)$")
+LIST_FIELDS = ("하이라이트", "본문요약")   # 불릿 목록으로 받는 항목
 
 def parse_articles(text):
     """AI 응답 파싱 (마크다운·구분자 누락에 강건하게)"""
@@ -567,8 +674,8 @@ def parse_articles(text):
     blocks = re.split(r"(?=^\s*#*\s*후보번호\s*[:：])", text, flags=re.M)
     results = []
     for block in blocks:
-        data = {"하이라이트": []}
-        is_hl = False
+        data = {k: [] for k in LIST_FIELDS}
+        list_key = None
         for raw in block.split("\n"):
             line = raw.strip().lstrip("#").strip()
             if not line:
@@ -576,20 +683,78 @@ def parse_articles(text):
             m = FIELD_RE.match(line)
             if m:
                 key, val = m.group(1), m.group(2).strip()
-                is_hl = (key == "하이라이트")
+                list_key = key if key in LIST_FIELDS else None
                 if key == "후보번호":
                     num = re.search(r"\d+", val)
                     if num:
                         data["후보번호"] = int(num.group())
-                elif key != "하이라이트":
+                elif list_key:
+                    if val:                       # '본문요약: 문장' 처럼 같은 줄에 쓴 경우
+                        b = BULLET_RE.match(val)
+                        data[key].append(b.group(1).strip() if b else val)
+                else:
                     data[key] = val
                 continue
-            if is_hl:
+            if list_key:
                 b = BULLET_RE.match(line)
                 if b:
-                    data["하이라이트"].append(b.group(1).strip())
+                    data[list_key].append(b.group(1).strip())
+                elif list_key == "본문요약":      # 불릿 없이 문장만 나열한 경우
+                    data[list_key].append(line)
         if "후보번호" in data:
             results.append(data)
+    return results
+
+
+# ============================================================
+# 본문 요약 (노션 상세 페이지 표시용)
+# ============================================================
+def build_body_summary_prompt(items):
+    """items: [(번호, 제목, 본문), ...]"""
+    payload = ""
+    for idx, title, content in items:
+        payload += (f"---기사 {idx}---\n제목: {title}\n"
+                    f"본문: {content[:BODY_SUMMARY_INPUT_CHARS]}\n\n")
+    return f"""
+당신은 뉴스 편집자입니다. 아래 기사 {len(items)}개의 본문을 '모두' 각각 요약하세요.
+
+[기사 목록]
+{payload}
+[작성 규칙]
+1. 기사마다 본문 전체 흐름(배경 → 핵심 내용 → 수치·근거 → 전망)을 담아 3~{BODY_SUMMARY_MAX_SENTS}문장으로 요약.
+2. 각 문장은 완결된 1문장, 명사형 어미로 끝낼 것 (~함, ~음, ~임, ~전망 등).
+3. 본문에 있는 사실·수치만 사용. 추측·평가 금지.
+4. 마크다운 굵게(**), 제목(#) 사용 금지. 설명 없이 결과 양식만 출력.
+
+[응답 양식]
+---ARTICLE---
+후보번호: (기사 번호)
+본문요약:
+- (문장 1)
+- (문장 2)
+- (문장 3)
+"""
+
+def summarize_bodies(items):
+    """items: [(제목, 본문), ...] → 기사별 본문 요약(문장 리스트) 리스트.
+    AI 1회 호출로 일괄 요약, AI 실패·누락분은 본문 앞부분 문장 단위 추출 요약"""
+    results = [[] for _ in items]
+    targets = [(i, t, c) for i, (t, c) in enumerate(items, start=1) if c and c != NO_BODY_TEXT]
+    if LLM_STATE["all_failed"]:
+        # AI 게이트웨이 장애 시 재시도로 실행 시간(30분 제한)을 넘기지 않도록 생략
+        print("ℹ️ 앞선 AI 호출 전부 실패 → 본문 요약은 추출 요약으로 대체", flush=True)
+    elif ALPHA_API_KEY and targets:
+        content = call_llm(build_body_summary_prompt(targets))
+        for d in (parse_articles(content) if content else []):
+            idx = d.get("후보번호")
+            sents = [s for s in d.get("본문요약", []) if s.strip()]
+            if idx and 1 <= idx <= len(items) and sents and not results[idx - 1]:
+                results[idx - 1] = sents[:BODY_SUMMARY_MAX_SENTS]
+    ai_cnt = sum(1 for r in results if r)
+    for i, (_, c) in enumerate(items):
+        if not results[i]:
+            results[i] = extractive_summary(c)
+    print(f"본문 요약: AI {ai_cnt}건 / 추출 요약 {len(items) - ai_cnt}건", flush=True)
     return results
 
 
@@ -696,9 +861,33 @@ def select_articles(candidates):
 # ============================================================
 # 노션 저장
 # ============================================================
-def add_to_notion(title, url, categories, summary, implication, highlights, article_content, basis=None):
+def body_blocks(article_content, body_summary):
+    """상세 페이지 하단: '본문 요약'(펼쳐 보임) + '원문 전체 보기'(접힌 토글, 잘림 없이 분할 저장)"""
+    blocks = [{"object": "block", "type": "divider", "divider": {}},
+              {"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt("📄 본문 요약")}}]
+    has_body = bool(article_content) and article_content != NO_BODY_TEXT
+    if body_summary:
+        for s in body_summary:
+            blocks.append({"object": "block", "type": "bulleted_list_item",
+                           "bulleted_list_item": {"rich_text": rt(s)}})
+    else:
+        blocks.append({"object": "block", "type": "paragraph", "paragraph": {
+            "rich_text": rt("본문 수집 실패 – 원문 링크 참조" if not has_body else "요약 없음 – 아래 원문 참조")}})
+
+    if has_body:
+        chunks = chunk_text(article_content)
+        blocks.append({"object": "block", "type": "toggle", "toggle": {
+            "rich_text": rt(f"📰 수집된 원문 전체 보기 ({len(article_content):,}자)"),
+            "children": [{"object": "block", "type": "paragraph", "paragraph": {"rich_text": rt(c)}}
+                         for c in chunks],
+        }})
+    return blocks
+
+def add_to_notion(title, url, categories, summary, implication, highlights, article_content,
+                  basis=None, body_summary=None):
     """categories: 분류 태그 리스트 (select 타입 DB면 첫 번째만 사용)
-    basis: 선정 근거 문구 (경제 기사용, 상단 회색 callout)"""
+    basis: 선정 근거 문구 (경제 기사용, 상단 회색 callout)
+    body_summary: 본문 요약 문장 리스트 (없으면 본문 앞부분 추출 요약)"""
     if isinstance(categories, str):
         categories = [categories]
     category = categories[0]
@@ -717,11 +906,9 @@ def add_to_notion(title, url, categories, summary, implication, highlights, arti
         for hl in highlights:
             children.append({"object": "block", "type": "bulleted_list_item",
                              "bulleted_list_item": {"rich_text": rt(hl)}})
-    children.extend([
-        {"object": "block", "type": "divider", "divider": {}},
-        {"object": "block", "type": "heading_3", "heading_3": {"rich_text": rt("📄 수집된 원문 내용")}},
-        {"object": "block", "type": "paragraph", "paragraph": {"rich_text": rt(article_content, 1500)}},
-    ])
+    if body_summary is None:
+        body_summary = extractive_summary(article_content)
+    children.extend(body_blocks(article_content, body_summary))
 
     if CATEGORY_TYPE == "select":
         category_value = {"select": {"name": category}}
@@ -995,12 +1182,13 @@ def run_econ(exclude_urls, exclude_titles):
         print(f"  {i}. {st['score']}점 (영향도 {st['impact']}, 보도 {st['coverage']}곳, "
               f"주요뉴스 {st['g_rank'] or '-'}위, {st['sub']}) {st['rep']['title'][:40]}", flush=True)
 
+    bodies = summarize_bodies([(st["rep"]["title"], st["content"]) for st in selected])
     saved = 0
-    for st in selected:
+    for st, body in zip(selected, bodies):
         ok = add_to_notion(
             st["rep"]["title"], st["url"], ["경제", st["sub"]],
             st["summary"], st["implication"], st["highlights"], st["content"],
-            basis=econ_basis(st),
+            basis=econ_basis(st), body_summary=body,
         )
         saved += int(ok)
     ai_cnt = sum(1 for st in selected if st["ai"])
@@ -1033,9 +1221,10 @@ def run_logistics(seen_urls, seen_titles):
     if FALLBACK_WITHOUT_AI:
         selected = fill_rule_based(selected, candidates)
 
+    origs = [candidates[d["후보번호"] - 1] for d in selected]
+    bodies = summarize_bodies([(o["title"], o["content"]) for o in origs])
     saved = 0
-    for d in selected:
-        orig = candidates[d["후보번호"] - 1]
+    for d, orig, body in zip(selected, origs, bodies):
         ok = add_to_notion(
             orig["title"],
             orig["link"],
@@ -1044,6 +1233,7 @@ def run_logistics(seen_urls, seen_titles):
             d.get("시사점", ""),
             d["하이라이트"] or ([] if d.get("rule_based") else ["본문 내용 참조"]),
             orig["content"],
+            body_summary=body,
         )
         saved += int(ok)
 
